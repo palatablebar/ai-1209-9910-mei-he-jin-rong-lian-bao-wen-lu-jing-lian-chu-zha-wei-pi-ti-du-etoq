@@ -30,15 +30,16 @@ PYTHONPATH=src python3 -m magnesium_flux_accum.cli serve --host 127.0.0.1 --port
 
 ## 系统架构与模块边界
 
-核心包位于 `src/magnesium_flux_accum/`，采用严格单向依赖（DAG）划分 7 个独立业务子包，每个子包仅暴露 `__init__.py`、`dto.py` 与 `facade.py` 公共契约，顶层由 `coordinator.py`、`cli.py` 与 `http_api.py` 编排：
+核心包位于 `src/magnesium_flux_accum/`，采用严格单向依赖（DAG）划分 8 个独立业务子包，每个子包仅暴露 `__init__.py`、`dto.py` 与 `facade.py` 公共契约，顶层由 `coordinator.py`、`cli.py` 与 `http_api.py` 编排：
 
 1. `crucible_tap_intake`：坩埚出镁取样分片接入、因果时间窗水位线截断、清炉/空坩埚/坏点掩码隔离与规范键排序。
-2. `smelt_epoch_db`：基于 SQLite WAL 的精炼规则代际持久化（`smelt_epochs`、`tap_commits`、`hearth_snapshots`），提供 `BEGIN IMMEDIATE` 乐观锁、幂等提交去重、撤回登记与原子版本回滚。
-3. `dross_assay_scaler`：高基线炉温与熔剂化验指标锚点中心化缩放，处理零方差与空有效炉次保护。
+2. `smelt_epoch_db`：基于 SQLite WAL 的精炼规则代际持久化（`smelt_epochs`、`tap_commits`、`hearth_snapshots`、`tap_ledger`、`tap_journal`），提供 `BEGIN IMMEDIATE` 乐观锁、`commit_key` 幂等提交、全局 `tap_id` 台账去重、提交流水回放、撤回登记与原子版本回滚。
+3. `dross_assay_scaler`：高基线炉温与熔剂化验指标锚点中心化缩放，支持跨批矩心合并、零方差与空有效炉次保护。
 4. `oxide_burst_gate`：氧化夹杂突增漂移监测、极端异常得分防上下溢归一权重计算以及离群保温炉膛隔离。
-5. `hearth_shard_merge`：基于 `decimal.Decimal` 24 位高精度定点上下文的多炉膛分片归约、跨切分等价合并与迟到炉次精确撤回。
+5. `hearth_shard_merge`：基于 `decimal.Decimal` 38 位高精度定点上下文的多炉膛**原始加权通道矩**分片归约、跨切分等价合并、全局矩心延迟标准化与迟到炉次精确撤回，保证分批/乱序收齐后的配比与整批严格一致。
 6. `refining_grad_step`：精炼剂投料比例微批梯度累积、梯度范数限幅、衰减率调度以及规则代际切换时的状态隔离重置。
-7. `alloy_equiv_probe`：逐条/微批/合批/乱序/多炉膛分片五态等价对拍器，以及基于 `tracemalloc` 的线性内存与吞吐基线探针。
+7. `dosing_advice_gate`：化验未齐时的投料建议就绪门控，按覆盖率/炉膛配额/取样时限裁决 `READY` / `PROVISIONAL` / `WAITING` 并给出显式依据；建议配比为集合级计算，与上报切分方式无关。
+8. `alloy_equiv_probe`：逐条/微批/合批/乱序/多炉膛分片五态等价对拍器，以及基于 `tracemalloc` 的线性内存与吞吐基线探针。
 
 ## HTTP 服务接口
 
@@ -46,10 +47,19 @@ PYTHONPATH=src python3 -m magnesium_flux_accum.cli serve --host 127.0.0.1 --port
 
 - `GET /healthz`：健康检查与当前激活精炼规则代际状态。
 - `GET /routes`：返回服务全部注册路由清单。
-- `POST /api/v1/smelting/taps`：提交一批坩埚出镁精炼取样（支持 `commit_key` 幂等重放、水位线与规则代际校验），返回缩放统计、炉膛归约摘要、梯度更新及氧化夹杂裁决。
+- `POST /api/v1/smelting/taps`：提交一批坩埚出镁精炼取样（支持 `commit_key` 幂等重放、水位线与规则代际校验、跨批次 `tap_id` 台账去重），返回缩放统计、炉膛归约摘要、梯度更新、氧化夹杂裁决以及 `dosing_advice` 投料建议快照。
+- `GET /api/v1/smelting/advice`：查询当前化验覆盖率下的投料建议门控裁决（`READY` / `PROVISIONAL` / `WAITING`）、配比建议、置信度与决策依据，支持 `now_ms`、`deadline_ms` 等查询参数。
 - `GET /api/v1/smelting/state`：查询当前激活精炼规则版本、累积梯度向量、有效出镁计数、炉膛快照与最新水位线。
 - `GET /api/v1/smelting/audit`：查询精炼代际变更记录、已提交批次、撤回登记与离群炉膛隔离审计。
 - `POST /api/v1/smelting/rollback`：按目标规则版本号与期望乐观锁版本执行精炼规则原子回滚，并触发下游梯度累积器状态隔离。
+
+## 关键一致性保证
+
+- **分批即整批**：炉膛归约只累加原始加权通道矩，标准化延迟到全局矩心汇总阶段，逐条/微批/合批/乱序/分片收齐同一样本集后的 digest、梯度与投料建议逐元素一致（`< 1e-12`），熔剂读数基线再高也不坍缩精度。
+- **重报不多算**：`(epoch_version, tap_id)` 持久化台账在单事务内去重，同一炉次无论同键重试、异键重报还是重启续报都只计一次。
+- **占位与超时零污染**：清炉占位、非有限值与超出取样水位线的读数在接入层即被隔离，不进入计数、归约、梯度，也不改变建议门控裁决。
+- **重启可续报**：提交流水落盘，重启后按序确定性重放，炉次状态与配比和停机前一致。
+- **建议可解释**：化验未齐时门控明确告知等待、到期降级或就绪的依据，等待期配比保持基准不变。
 
 ## 二期演进预留
 

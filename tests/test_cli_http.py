@@ -64,6 +64,7 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertIn("/api/v1/smelting/state", paths)
         self.assertIn("/api/v1/smelting/audit", paths)
         self.assertIn("/api/v1/smelting/rollback", paths)
+        self.assertIn("/api/v1/smelting/advice", paths)
 
         st_nf, body_nf = self.router.dispatch("GET", "/api/v1/smelting/nonexistent")
         self.assertEqual(st_nf, 404)
@@ -130,6 +131,39 @@ class TestCliAndHttpApi(unittest.TestCase):
         st, body = self.router.dispatch("POST", "/api/v1/smelting/taps", b"{}")
         self.assertEqual(st, 400)
         self.assertIn("error", body)
+
+    def test_http_advice_endpoint_reflects_readiness_and_basis(self) -> None:
+        st_wait, wait_body = self.router.dispatch("GET", "/api/v1/smelting/advice")
+        self.assertEqual(st_wait, 200)
+        self.assertEqual(wait_body["status"], "WAITING")
+        self.assertTrue(wait_body["rationale"])
+
+        req = {
+            "commit_key": "advice-batch",
+            "watermark_ms": 1_700_005_000_000,
+            "records": [
+                {
+                    "tap_id": f"ADV-{h}-{i}",
+                    "hearth_id": h,
+                    "sample_ts_ms": 1_700_004_000_000 + i,
+                    "flux_ratio_ppm": 1e8 + 10.0 + i,
+                    "oxide_ppm": 18.0,
+                    "bath_temp_c": 685.0,
+                    "target_dross_delta": -0.2,
+                }
+                for h in ("H01", "H02", "H03", "H04")
+                for i in range(2)
+            ],
+        }
+        st_submit, _ = self.router.dispatch(
+            "POST", "/api/v1/smelting/taps", json.dumps(req).encode("utf-8")
+        )
+        self.assertEqual(st_submit, 200)
+        st_ready, ready_body = self.router.dispatch("GET", "/api/v1/smelting/advice")
+        self.assertEqual(st_ready, 200)
+        self.assertEqual(ready_body["status"], "READY")
+        self.assertEqual(len(ready_body["covered_hearths"]), 4)
+        self.assertIn("advice_basis", ready_body)
 
     def test_localhost_ephemeral_port_http_smoke(self) -> None:
         server = create_http_server("127.0.0.1", 0, coordinator=self.coord)

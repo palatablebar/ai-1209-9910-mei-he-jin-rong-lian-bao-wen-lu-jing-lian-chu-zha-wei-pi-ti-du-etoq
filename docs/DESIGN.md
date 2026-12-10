@@ -28,19 +28,32 @@ dross_assay_scaler    oxide_burst_gate           |
              refining_grad_step (Level 3) <------+
                 |
                 v
+        dosing_advice_gate (Level 3.5)
+                |
+                v
         alloy_equiv_probe (Level 4)
                 |
                 v
       coordinator / cli / http_api
 ```
 
-所有跨子包依赖仅通过目标子包的 `dto.py`、`facade.py` 或 `__init__.py` 导入，严禁环状依赖与跨模块私有符号访问。
+所有跨子包依赖仅通过目标子包的 `dto.py`、`facade.py` 或 `__init__.py` 导入，严禁环状依赖与跨模块私有符号访问。`dosing_advice_gate` 仅依赖 `refining_grad_step` 的限幅函数与 `smelt_epoch_db` 的规则契约，不反向依赖协调器。
 
 ## 3. 数值对齐与状态传播机制
 
-### 3.1 规范排序与 24 位定点分片归约
+### 3.0 原始充分统计量归约：分批与整批严格对齐
 
-`crucible_tap_intake` 在完成因果水位线截断与掩码标记后，按 `(hearth_id, sample_ts_ms, tap_id)` 对有效样本执行确定性排序。`hearth_shard_merge` 在 24 位十进制精度上下文下将每条有效记录的标准化特征向量、氧化加权系数与目标残差累加至炉膛充分统计量 `HearthShardAcc`。
+化验分片上报与整批上报对不上的根因，是在批边界内提前完成标准化并累加标准化后的梯度：批内均值/方差随分片方式变化，导致同一炉次的最终配比依赖上报切分。重构后的 `hearth_shard_merge` 只在 38 位十进制、`1e-18` 定点晶格上累加**原始加权通道矩**（`weight_sum`、`weighted_target_sum`、`weighted_raw_sum`、`weighted_cross_sum`、`weighted_sq_residual_sum`）。标准化被推迟到 `summarize` 阶段，用协调器维护的**全局合并矩心**（`AssayScalerStats` 经 `merge_stats` 跨批合并）一次性完成：
+
+```text
+grad_j = ( Σw·x_j·t - mean_j·Σw·t ) / ( Σw · std_j )
+```
+
+零方差通道梯度取零。由于原始矩的加法满足结合律与交换律，任意分片、乱序、逐条/合批路径在收齐同一样本集后产生完全相同的炉膛累加器、摘要 digest 与集合级梯度；高基线下的有效位由锚点平移矩（见 3.2）与 38 位精度共同保证。
+
+### 3.1 规范排序与 38 位定点分片归约
+
+`crucible_tap_intake` 在完成因果水位线截断与掩码标记后，按 `(hearth_id, sample_ts_ms, tap_id)` 对有效样本执行确定性排序。`hearth_shard_merge` 在 38 位十进制精度上下文下将每条有效记录的原始通道加权矩与目标残差累加至炉膛充分统计量 `HearthShardAcc`。
 
 由于高精度定点加法满足结合律与交换律（在统一量化标度下），任意分片合并与迟到分片精确撤回均可产生与原始顺序无关的确定性结果。
 
@@ -54,12 +67,22 @@ dross_assay_scaler    oxide_burst_gate           |
 
 ### 3.4 规则代际跨模块传播与回滚隔离
 
-`smelt_epoch_db` 使用 SQLite WAL 模式并强制 `BEGIN IMMEDIATE` 事务，维护三张核心表：
+`smelt_epoch_db` 使用 SQLite WAL 模式并强制 `BEGIN IMMEDIATE` 事务，维护五张核心表：
 - `smelt_epochs`：精炼规则代际表（版本号、限幅范数、夹杂告警上限、衰减因子、步长、状态）。
 - `tap_commits`：批次提交幂等记录与撤回状态表（`commit_key` 唯一约束）。
 - `hearth_snapshots`：按代际和炉膛保存的检查点摘要。
+- `tap_ledger`：以 `(epoch_version, tap_id)` 为主键的全局取样台账，`INSERT OR IGNORE` 在单个 `BEGIN IMMEDIATE` 事务内完成跨批次、跨重启的取样去重，从根上杜绝同一炉次重报多算。
+- `tap_journal`：按自增 `seq` 排序的提交流水，留存每批规范化有效样本、水位线、隔离标志与当批缩放矩快照。
 
-`oxide_burst_gate`、`hearth_shard_merge` 与 `refining_grad_step` 均显式携带并校验 `epoch_version`。当触发版本切换或回滚时，`refining_grad_step` 自动清空并隔离旧代际累积梯度，防止历史配比梯度污染新激活代际。
+`oxide_burst_gate`、`hearth_shard_merge` 与 `refining_grad_step` 均显式携带并校验 `epoch_version`。当触发版本切换或回滚时，协调器丢弃绑定旧激活序号的全部运行态（炉膛累加器、全局矩心、分片缓存），并由 `refining_grad_step` 清空旧代际累积梯度，防止历史配比梯度污染新激活代际。
+
+### 3.5 重启确定性续报
+
+进程重新打开同一 SQLite 文件时，协调器按 `tap_journal` 的 `seq` 顺序重放所有非 `RETRACTED` 条目：每条流水复用与在线路径完全相同的 intake → 矩心合并 → 门控 → 原始矩归约 → 梯度步进管线。由于归约满足结合/交换律且矩心合并确定，重放结束后的炉膛累加器、全局缩放统计、梯度状态与 digest 与停机前逐值一致；`tap_ledger` 同时阻止重启后的重复取样再次入账。撤回事件通过流水的 `RETRACTED` 状态在重放中自然跳过。
+
+### 3.6 部分化验下的投料建议门控
+
+`dosing_advice_gate` 在"等齐化验会耽误除渣"与"提前给配比易波动"之间做显式裁决。它只读取已入账有效样本的炉膛计数与集合级全局梯度，清炉占位、超水位线与非有限读数在 intake 阶段已被隔离，因此永远无法改变覆盖率或建议。门控输出 `READY` / `PROVISIONAL` / `WAITING` 三态、置信度、缺失/欠配额炉膛、是否逾期以及人类可读的 `rationale` 与 `advice_basis`。建议配比以代际固定基准为起点、对全局梯度做一次限幅校正，故与分批方式和流式步进轨迹无关，分批乱序收齐后与整批上报给出完全相同的配比。
 
 ## 4. 二期演进预留设计
 

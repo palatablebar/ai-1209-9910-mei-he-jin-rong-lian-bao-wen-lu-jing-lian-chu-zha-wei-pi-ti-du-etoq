@@ -18,6 +18,7 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/smelting/state", "description": "Query active epoch and flux state"},
     {"method": "GET", "path": "/api/v1/smelting/audit", "description": "Query epoch, commit, and snapshot audit"},
     {"method": "POST", "path": "/api/v1/smelting/rollback", "description": "Rollback refining epoch rule"},
+    {"method": "GET", "path": "/api/v1/smelting/advice", "description": "Dosing advice readiness gate and flux ratio recommendation"},
 )
 
 
@@ -82,6 +83,29 @@ class SmeltingRouter:
                     exclude_isolated=exclude_isolated,
                 )
                 return (HTTPStatus.OK, result)
+
+            if upper_method == "GET" and path == "/api/v1/smelting/advice":
+                from .dosing_advice_gate import DosingAdvicePolicy
+
+                now_ms = int(query["now_ms"][0]) if query.get("now_ms") else None
+                policy_kwargs: dict[str, Any] = {}
+                if query.get("deadline_ms"):
+                    policy_kwargs["deadline_ms"] = int(query["deadline_ms"][0])
+                if query.get("expected_hearths"):
+                    policy_kwargs["expected_hearths"] = tuple(
+                        query["expected_hearths"][0].split(",")
+                    )
+                if query.get("min_samples_per_hearth"):
+                    policy_kwargs["min_samples_per_hearth"] = int(
+                        query["min_samples_per_hearth"][0]
+                    )
+                if query.get("min_coverage_ratio"):
+                    policy_kwargs["min_coverage_ratio"] = float(
+                        query["min_coverage_ratio"][0]
+                    )
+                policy = DosingAdvicePolicy(**policy_kwargs) if policy_kwargs else None
+                advice = self.coordinator.evaluate_dosing_advice(now_ms=now_ms, policy=policy)
+                return (HTTPStatus.OK, advice.to_dict())
 
             if upper_method == "POST" and path == "/api/v1/smelting/rollback":
                 payload = self._decode_json(body)

@@ -2,6 +2,12 @@
 
 from .coordinator import SmeltingCoordinator
 from .crucible_tap_intake import CrucibleTapIntakeService, CrucibleTapRecord
+from .dosing_advice_gate import (
+    AdviceStatus,
+    DosingAdvice,
+    DosingAdviceGateService,
+    DosingAdvicePolicy,
+)
 from .dross_assay_scaler import DrossAssayScalerService
 from .hearth_shard_merge import HearthShardMergeService
 from .oxide_burst_gate import OxideBurstGateService
@@ -10,9 +16,13 @@ from .smelt_epoch_db import SmeltEpochDbService, SmeltEpochRule
 from .alloy_equiv_probe import AlloyEquivProbeService, generate_synthetic_taps
 
 __all__ = [
+    "AdviceStatus",
     "AlloyEquivProbeService",
     "CrucibleTapIntakeService",
     "CrucibleTapRecord",
+    "DosingAdvice",
+    "DosingAdviceGateService",
+    "DosingAdvicePolicy",
     "DrossAssayScalerService",
     "HearthShardMergeService",
     "OxideBurstGateService",

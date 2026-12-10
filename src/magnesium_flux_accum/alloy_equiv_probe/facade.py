@@ -98,12 +98,17 @@ class AlloyEquivProbeService:
 
         shard_maps: list[dict[str, HearthShardAccumulator]] = []
         for active_chunk in filtered_chunks:
-            scaled = self._scaler.transform_records(active_chunk, merged_stats)
+            # Raw moment accumulation is batch-boundary independent; the global merged
+            # statistics are applied once during the final reduction below.
             verdict = self._gate.evaluate_batch(active_chunk, rule)
-            shard_maps.append(self._merge.build_hearth_accumulators(scaled, verdict, exclude_isolated=False))
+            shard_maps.append(
+                self._merge.build_hearth_accumulators(active_chunk, verdict, exclude_isolated=False)
+            )
 
         merged_accs = self._merge.merge_shard_maps(shard_maps, epoch_version=rule.epoch_version)
-        summary = self._merge.summarize(merged_accs, epoch_version=rule.epoch_version)
+        summary = self._merge.summarize(
+            merged_accs, epoch_version=rule.epoch_version, scaler_stats=merged_stats
+        )
         outcome = self._grad.apply_merged_summary(self._grad.initial_state(rule), summary, rule)
         return ModeExecutionSnapshot(
             mode_name, summary.total_count, merged_stats.means, merged_stats.stds,
@@ -155,6 +160,7 @@ class AlloyEquivProbeService:
         t_start = time.perf_counter()
         running_accs: dict[str, HearthShardAccumulator] = {}
         state = self._grad.initial_state(rule)
+        global_stats: AssayScalerStats | None = None
 
         produced = 0
         for b_idx in range(batch_count):
@@ -166,11 +172,18 @@ class AlloyEquivProbeService:
             wm = watermark_ms + b_idx * 1000
             chunk = generate_synthetic_taps(cur_n, wm, 9910 + b_idx, 1e8, 1, 0, False)
             intake = self._intake.ingest_batch(chunk, wm)
-            _, scaled = self._scaler.fit_transform(intake.active_records)
+            chunk_stats = self._scaler.fit_stats(intake.active_records)
+            global_stats = (
+                chunk_stats
+                if global_stats is None or global_stats.sample_count == 0
+                else self._scaler.merge_stats(global_stats, chunk_stats)
+            )
             verdict = self._gate.evaluate_batch(intake.active_records, rule)
-            shard_map = self._merge.build_hearth_accumulators(scaled, verdict)
+            shard_map = self._merge.build_hearth_accumulators(intake.active_records, verdict)
             running_accs = self._merge.merge_shard_maps([running_accs, shard_map], rule.epoch_version)
-            summary = self._merge.summarize(running_accs, rule.epoch_version)
+            summary = self._merge.summarize(
+                running_accs, rule.epoch_version, scaler_stats=global_stats
+            )
             state = self._grad.apply_merged_summary(state, summary, rule).state
             latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 

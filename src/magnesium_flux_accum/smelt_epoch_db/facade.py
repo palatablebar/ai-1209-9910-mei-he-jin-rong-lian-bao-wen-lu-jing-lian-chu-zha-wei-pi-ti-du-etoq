@@ -62,6 +62,20 @@ class SmeltEpochDbService:
                 "digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL, "
                 "FOREIGN KEY(epoch_version) REFERENCES smelt_epochs(epoch_version))"
             )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS tap_ledger ("
+                "epoch_version INTEGER NOT NULL, tap_id TEXT NOT NULL, "
+                "commit_key TEXT NOT NULL, created_at_ms INTEGER NOT NULL, "
+                "PRIMARY KEY (epoch_version, tap_id))"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS tap_journal ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, commit_key TEXT NOT NULL, "
+                "epoch_version INTEGER NOT NULL, watermark_ms INTEGER NOT NULL, "
+                "exclude_isolated INTEGER NOT NULL, status TEXT NOT NULL, "
+                "active_records_json TEXT NOT NULL, scaler_stats_json TEXT NOT NULL, "
+                "created_at_ms INTEGER NOT NULL)"
+            )
 
     @contextmanager
     def _immediate_tx(self) -> Iterator[sqlite3.Cursor]:
@@ -285,6 +299,97 @@ class SmeltEpochDbService:
                 (epoch_version, hearth_id, sample_count, json.dumps(list(grad_vector)), digest, now_ms),
             )
         return HearthSnapshotRecord(epoch_version, hearth_id, sample_count, grad_vector, digest, now_ms)
+
+    def register_tap_ids(
+        self, epoch_version: int, tap_ids: Sequence[str], commit_key: str
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Atomically register tap ids for an epoch; split into (accepted, duplicates).
+
+        The (epoch_version, tap_id) primary key makes cross-batch and cross-restart
+        duplicate reporting impossible even under concurrent submitters.
+        """
+        unique_ids = tuple(dict.fromkeys(tap_ids))
+        accepted: list[str] = []
+        duplicates: list[str] = []
+        now_ms = self._now_ms()
+        with self._immediate_tx() as cur:
+            for tap_id in unique_ids:
+                cur.execute(
+                    "INSERT OR IGNORE INTO tap_ledger (epoch_version, tap_id, commit_key, created_at_ms) "
+                    "VALUES (?,?,?,?)",
+                    (epoch_version, tap_id, commit_key, now_ms),
+                )
+                if cur.rowcount > 0:
+                    accepted.append(tap_id)
+                else:
+                    duplicates.append(tap_id)
+        return tuple(accepted), tuple(duplicates)
+
+    def known_tap_ids(self, epoch_version: int) -> frozenset[str]:
+        """Return every tap id already registered for the given epoch."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT tap_id FROM tap_ledger WHERE epoch_version = ?", (epoch_version,)
+            ).fetchall()
+        return frozenset(str(row["tap_id"]) for row in rows)
+
+    def append_journal(
+        self,
+        commit_key: str,
+        epoch_version: int,
+        watermark_ms: int,
+        exclude_isolated: bool,
+        active_records: Sequence[dict[str, Any]],
+        scaler_stats: dict[str, Any],
+        status: str = "COMMITTED",
+    ) -> int:
+        """Persist the ordered replay journal entry for one accepted batch."""
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO tap_journal "
+                "(commit_key, epoch_version, watermark_ms, exclude_isolated, status, "
+                "active_records_json, scaler_stats_json, created_at_ms) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    commit_key,
+                    epoch_version,
+                    watermark_ms,
+                    1 if exclude_isolated else 0,
+                    status,
+                    json.dumps(list(active_records), sort_keys=True),
+                    json.dumps(scaler_stats, sort_keys=True, default=str),
+                    self._now_ms(),
+                ),
+            )
+            seq = int(cur.lastrowid)
+        return seq
+
+    def mark_journal_retracted(self, commit_key: str) -> None:
+        """Flag every journal entry of a retracted commit so replay can skip it."""
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "UPDATE tap_journal SET status = 'RETRACTED' WHERE commit_key = ?",
+                (commit_key,),
+            )
+
+    def fetch_journal(self) -> tuple[dict[str, Any], ...]:
+        """Return the durable, sequence-ordered journal for deterministic restart replay."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tap_journal ORDER BY seq ASC"
+            ).fetchall()
+        return tuple(
+            {
+                "seq": int(row["seq"]),
+                "commit_key": str(row["commit_key"]),
+                "epoch_version": int(row["epoch_version"]),
+                "watermark_ms": int(row["watermark_ms"]),
+                "exclude_isolated": bool(row["exclude_isolated"]),
+                "status": str(row["status"]),
+                "active_records": json.loads(str(row["active_records_json"])),
+                "scaler_stats": json.loads(str(row["scaler_stats_json"])),
+            }
+            for row in rows
+        )
 
     def fetch_audit_trail(self, limit: int = 50) -> AuditTrailView:
         """Return recent epochs, batch commits, and hearth snapshots for diagnostics."""

@@ -36,6 +36,28 @@
 4. **高精度可逆撤回不变量**：对已合并分片执行撤回后，剩余炉膛聚合状态与从未合入该分片的状态差值必须 `< 1e-12`；对同一分片重复撤回保持幂等。
 5. **换版与回滚隔离不变量**：当 `epoch_version` 切换或执行回滚时，梯度累积器自动隔离旧代际状态并清零旧累积量，同时拒绝将旧代际分片混入新代际归约。
 6. **幂等提交与乐观锁不变量**：相同 `commit_key` 重复提交必须返回首次提交快照而不重复更新状态；规则更新或回滚若 `expected_version` 与库内当前版本不符，必须抛出版本冲突异常。
+7. **分批-整批配比不变量**：同一有效样本集无论以逐条、微批、合批、乱序还是多炉膛分片上报，炉膛充分统计量只累加**原始加权通道矩**，标准化统一在汇总阶段按全局矩心执行；最终归约摘要、梯度与投料建议必须逐元素一致（最大绝对差 `< 1e-12`），与熔剂读数基线高低无关。
+8. **全局取样幂等不变量**：同一 `epoch_version` 下相同 `tap_id` 即使出现在不同 `commit_key`（重试、重报、重启续报）中也只能被计一次；重复部分进入 `duplicate_tap_dropped` 计数，不得改变炉膛归约、梯度或投料建议。去重台账持久化于 `tap_ledger`，跨进程重启仍然生效。
+9. **重启续报确定性不变量**：进程重启后协调器必须按 `tap_journal` 提交流水顺序重放，重建的炉膛累加器、全局缩放矩心、梯度状态与摘要 digest 必须与停机前逐值一致；续报后的最终状态与从未中断的连续上报一致。
+10. **投料建议门控不变量**：建议门控仅基于已接收的有效样本计数；清炉占位、超水位线读数、非有限值一律不参与覆盖率与配比。门控输出 `READY` / `PROVISIONAL` / `WAITING` 三态及显式 `rationale` 与 `advice_basis`；`WAITING` 时配比保持基准值不变，`PROVISIONAL` 仅在取样时限到期且至少有一条有效样本时给出并标注降置信依据。
+
+## 2.1 投料建议门控策略 (`DosingAdvicePolicy`)
+
+| 字段 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `expected_hearths` | `("H01".."H04")` | 本炉次应到齐的保温炉膛集合 |
+| `min_samples_per_hearth` | `2` | 单炉膛进入 READY 所需最少有效样本数 |
+| `min_coverage_ratio` | `0.75` | READY 所需炉膛覆盖率 |
+| `deadline_ms` | `None` | 取样时限；到期后仍未齐套则允许 PROVISIONAL 以免耽误除渣 |
+| `provisional_min_samples` | `1` | 允许给出 PROVISIONAL 的最低有效样本数 |
+
+裁决规则：
+
+- **READY**：覆盖率达标且所有已覆盖炉膛满足配额，置信度 1.0，按 `base - step_rate * clip(全局梯度)` 给出集合级配比。
+- **PROVISIONAL**：未达 READY 条件但 `now_ms >= deadline_ms` 且有效样本数不少于 `provisional_min_samples`；置信度 `0.5 * 覆盖率`，并在 `rationale` 中列明缺失炉膛与欠配额炉膛。
+- **WAITING**：其余情况；配比保持基准配比不变，`rationale` 说明仍在等待的炉膛与配额。
+
+集合级配比以代际固定基准 `DEFAULT_FLUX_WEIGHTS` 为起点，只依赖当前有效样本集合的全局梯度，与分批方式、流式步进轨迹无关，因此分批乱序收齐后的建议与整批上报完全一致。
 
 ## 3. HTTP API 规范
 
@@ -72,7 +94,10 @@
   ]
 }
 ```
-返回 `200 OK`，包含 `idempotent_replay`、`epoch_version`、`active_count`、`masked_count`、`future_quarantined`、`isolated_hearths`、`grad_vector`、`flux_weights`、`digest`。
+返回 `200 OK`，包含 `idempotent_replay`、`epoch_version`、`active_count`、`masked_count`、`future_quarantined_count`、`duplicate_tap_dropped`、`duplicate_tap_ids`、`isolated_hearths`、`grad_vector`、`flux_weights`、`dosing_advice`、`digest`。其中 `duplicate_tap_dropped` 统计跨批次/跨重启命中 `tap_ledger` 台账而被拒绝的重复取样数；`dosing_advice` 为本次提交后的建议门控快照（含状态、配比建议与依据）。
+
+### `GET /api/v1/smelting/advice`
+可选查询参数 `now_ms`、`deadline_ms`、`expected_hearths`（逗号分隔）、`min_samples_per_hearth`、`min_coverage_ratio`。返回 `200 OK` 与 `DosingAdvice`：`status`（`READY` / `PROVISIONAL` / `WAITING`）、`flux_ratio_recommendation`、`confidence`、`covered_hearths`、`missing_hearths`、`coverage_ratio`、`overdue`、`rationale` 与 `advice_basis`。
 
 ### `GET /api/v1/smelting/state`
 返回当前激活规则代际、最新水位线、有效累计样本数、精炼剂配比参数向量、炉膛归约摘要与最近检查点哈希。

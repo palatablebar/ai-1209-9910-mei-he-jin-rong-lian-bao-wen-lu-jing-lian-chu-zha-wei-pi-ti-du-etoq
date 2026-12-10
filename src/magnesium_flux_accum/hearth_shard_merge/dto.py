@@ -1,4 +1,4 @@
-"""Data contracts for quantized multi-hearth shard reduction and late retraction."""
+"""Data contracts for quantized multi-hearth shard reduction and exact retraction."""
 
 from __future__ import annotations
 
@@ -13,25 +13,24 @@ class EpochMismatchError(ValueError):
 
 @dataclass(frozen=True)
 class HearthShardAccumulator:
-    """Fixed-grid 24-digit Decimal sufficient statistics for one holding hearth."""
+    """Raw, batch-boundary-independent sufficient statistics for one holding hearth.
+
+    The accumulator deliberately stores *unstandardized* weighted moments of the raw
+    assay channels (flux ratio / oxide / bath temperature) instead of batch-scaled
+    features. Standardization is deferred to the global reduction step so that any
+    split of the same sample set — single record, micro-batch, full batch, shuffled,
+    or hearth-sharded — recombines into the identical hearth state.
+    """
 
     epoch_version: int
     hearth_id: str
     sample_count: int
     weight_sum: Decimal
-    weighted_grad_sum: tuple[Decimal, Decimal, Decimal]
+    weighted_target_sum: Decimal
+    weighted_raw_sum: tuple[Decimal, Decimal, Decimal]
+    weighted_cross_sum: tuple[Decimal, Decimal, Decimal]
     weighted_sq_residual_sum: Decimal
     digest: str
-
-    def mean_grad(self) -> tuple[float, float, float]:
-        """Compute weighted average refining gradient for this hearth."""
-        if self.sample_count <= 0 or self.weight_sum <= Decimal("0"):
-            return (0.0, 0.0, 0.0)
-        return (
-            float(self.weighted_grad_sum[0] / self.weight_sum),
-            float(self.weighted_grad_sum[1] / self.weight_sum),
-            float(self.weighted_grad_sum[2] / self.weight_sum),
-        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize accumulator to JSON-compatible primitives."""
@@ -40,7 +39,10 @@ class HearthShardAccumulator:
             "hearth_id": self.hearth_id,
             "sample_count": self.sample_count,
             "weight_sum": str(self.weight_sum),
-            "mean_grad": list(self.mean_grad()),
+            "weighted_target_sum": str(self.weighted_target_sum),
+            "weighted_raw_sum": [str(v) for v in self.weighted_raw_sum],
+            "weighted_cross_sum": [str(v) for v in self.weighted_cross_sum],
+            "weighted_sq_residual_sum": str(self.weighted_sq_residual_sum),
             "digest": self.digest,
         }
 
